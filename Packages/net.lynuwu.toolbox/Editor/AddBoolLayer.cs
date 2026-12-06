@@ -1,4 +1,4 @@
-﻿#if UNITY_EDITOR
+#if UNITY_EDITOR
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor.Animations;
@@ -43,8 +43,11 @@ public class AddBoolLayer : EditorWindow
     private bool quickOutfits = false;
     private DefaultAsset animationsDirectory;
     private string selectedIntParameter;
+    [SerializeField]
+    private List<string> quickOutfitMenuOrder = new List<string>();
 
     private Vector2 scrollPosition;
+    private Vector2 quickOutfitOrderScrollPosition;
 
     [MenuItem("Toolbox/Create Bool Layer", false, 3)]
     public static void ShowWindow()
@@ -154,6 +157,52 @@ public class AddBoolLayer : EditorWindow
             {
                 EditorGUILayout.HelpBox("Animator Controller not found.", MessageType.Info);
             }
+
+            string directoryPath = animationsDirectory != null ? AssetDatabase.GetAssetPath(animationsDirectory) : null;
+            if (!string.IsNullOrEmpty(directoryPath) && AssetDatabase.IsValidFolder(directoryPath))
+            {
+                var outfitPreview = ApplyQuickOutfitMenuOrder(GetQuickOutfitDirectories(false, false));
+                EditorGUILayout.Space();
+                EditorGUILayout.LabelField("Menu Order Preview", EditorStyles.boldLabel);
+                EditorGUILayout.HelpBox("This is the order used in the generated outfits menu. Use Up and Down to change it; folder numbers still set the integer value.", MessageType.Info);
+
+                quickOutfitOrderScrollPosition = EditorGUILayout.BeginScrollView(quickOutfitOrderScrollPosition, GUILayout.MaxHeight(180));
+                if (outfitPreview.Count == 0)
+                {
+                    EditorGUILayout.HelpBox("No numbered outfit folders with .anim clips found. Name folders like '0. Outfit Name'.", MessageType.Info);
+                }
+                else
+                {
+                    bool orderChanged = false;
+                    for (int i = 0; i < outfitPreview.Count; i++)
+                    {
+                        EditorGUILayout.BeginHorizontal("box");
+                        EditorGUILayout.LabelField($"{i + 1}. {outfitPreview[i].name} (int {outfitPreview[i].index})");
+                        using (new EditorGUI.DisabledScope(i == 0))
+                        {
+                            if (GUILayout.Button("Up", GUILayout.Width(44)))
+                            {
+                                MoveQuickOutfitMenuItem(i, i - 1);
+                                orderChanged = true;
+                            }
+                        }
+                        using (new EditorGUI.DisabledScope(i == outfitPreview.Count - 1))
+                        {
+                            if (GUILayout.Button("Down", GUILayout.Width(54)))
+                            {
+                                MoveQuickOutfitMenuItem(i, i + 1);
+                                orderChanged = true;
+                            }
+                        }
+                        EditorGUILayout.EndHorizontal();
+                        if (orderChanged)
+                            break;
+                    }
+                    if (orderChanged)
+                        Repaint();
+                }
+                EditorGUILayout.EndScrollView();
+            }
         }
 
         GUI.enabled =
@@ -244,55 +293,15 @@ public class AddBoolLayer : EditorWindow
         }
         else
         {
-            string dirPath = AssetDatabase.GetAssetPath(animationsDirectory);
-            if (!Directory.Exists(dirPath))
-            {
-                Debug.LogError("Selected Animations Directory does not exist.");
-                return;
-            }
-
-            var dirs = Directory.GetDirectories(dirPath);
-            var validDirs = new List<(int index, string name, string path, List<AnimationClip> clips)>();
-            var regex = new Regex(@"^(\d+)\. (.+)$");
-
-            foreach (var dir in dirs)
-            {
-                string dirName = Path.GetFileName(dir);
-                var match = regex.Match(dirName);
-                if (match.Success && int.TryParse(match.Groups[1].Value, out int index) && index <= 255)
-                {
-                    string name = match.Groups[2].Value;
-                    var clips = Directory.GetFiles(dir, "*.anim", SearchOption.TopDirectoryOnly)
-                        .Select(f => {
-                            var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(f.Replace('\\', '/'));
-                            if (clip == null) Debug.LogWarning($"Failed to load animation clip at {f}");
-                            return clip;
-                        })
-                        .Where(clip => clip != null)
-                        .ToList();
-                    if (clips.Count > 0)
-                    {
-                        validDirs.Add((index, name, dir, clips));
-                        Debug.Log($"Directory '{name}' (index {index}) has {clips.Count} animation clips.");
-                    }
-                    else
-                    {
-                        Debug.LogWarning($"No animation clips found in directory '{name}' (index {index}). Skipping.");
-                    }
-                }
-                else
-                {
-                    Debug.LogWarning($"Directory '{dirName}' does not match the required naming pattern (e.g., '0. Set 1') and will be skipped.");
-                }
-            }
-
-            validDirs.Sort((a, b) => a.index.CompareTo(b.index));
+            var validDirs = GetQuickOutfitDirectories(true, true);
             if (validDirs.Count == 0 || validDirs.Select(dir => dir.index).Distinct().Count() != validDirs.Count ||
                 validDirs.Select(dir => dir.name).Distinct().Count() != validDirs.Count)
             {
                 Debug.LogError("Quick Outfits needs at least one outfit and unique folder indices and names.");
                 return;
             }
+
+            validDirs = ApplyQuickOutfitMenuOrder(validDirs);
 
             var requested = validDirs.SelectMany(dir => dir.clips.Select(clip => ($"{dir.name}/{clip.name}", false)))
                 .Append((selectedIntParameter, true));
@@ -319,9 +328,8 @@ public class AddBoolLayer : EditorWindow
                     VRCExpressionsMenu outfitMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
                     outfitMenu.name = name;
 
-                    // Add "Enable" toggle
-                    if (index != 0)
-                        outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
+                    // Add "Enable" toggle for every outfit index, including zero.
+                    outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
                     {
                         name = "Enable",
                         type = VRCExpressionsMenu.Control.ControlType.Toggle,
@@ -443,6 +451,89 @@ public class AddBoolLayer : EditorWindow
                 }
             }
         }
+    }
+
+    private List<(int index, string name, string path, List<AnimationClip> clips)> GetQuickOutfitDirectories(bool loadClips, bool logWarnings)
+    {
+        var outfits = new List<(int index, string name, string path, List<AnimationClip> clips)>();
+        string directoryPath = animationsDirectory != null ? AssetDatabase.GetAssetPath(animationsDirectory) : null;
+        if (string.IsNullOrEmpty(directoryPath) || !Directory.Exists(directoryPath))
+        {
+            if (logWarnings)
+                Debug.LogError("Selected Animations Directory does not exist.");
+            return outfits;
+        }
+
+        var regex = new Regex(@"^(\d+)\. (.+)$");
+        foreach (var directory in Directory.GetDirectories(directoryPath))
+        {
+            string directoryName = Path.GetFileName(directory);
+            var match = regex.Match(directoryName);
+            if (!match.Success || !int.TryParse(match.Groups[1].Value, out int index) || index > 255)
+            {
+                if (logWarnings)
+                    Debug.LogWarning($"Directory '{directoryName}' does not match the required naming pattern (e.g., '0. Set 1') and will be skipped.");
+                continue;
+            }
+
+            string name = match.Groups[2].Value;
+            string[] animationFiles = Directory.GetFiles(directory, "*.anim", SearchOption.TopDirectoryOnly);
+            var clips = new List<AnimationClip>();
+            if (loadClips)
+            {
+                clips = animationFiles
+                    .Select(file =>
+                    {
+                        var clip = AssetDatabase.LoadAssetAtPath<AnimationClip>(file.Replace('\\', '/'));
+                        if (clip == null && logWarnings)
+                            Debug.LogWarning($"Failed to load animation clip at {file}");
+                        return clip;
+                    })
+                    .Where(clip => clip != null)
+                    .ToList();
+            }
+
+            bool hasClips = loadClips ? clips.Count > 0 : animationFiles.Length > 0;
+            if (!hasClips)
+            {
+                if (logWarnings)
+                    Debug.LogWarning($"No animation clips found in directory '{name}' (index {index}). Skipping.");
+                continue;
+            }
+
+            outfits.Add((index, name, directory.Replace('\\', '/'), clips));
+            if (logWarnings)
+                Debug.Log($"Directory '{name}' (index {index}) has {clips.Count} animation clips.");
+        }
+
+        outfits.Sort((a, b) => a.index.CompareTo(b.index));
+        return outfits;
+    }
+
+    private List<(int index, string name, string path, List<AnimationClip> clips)> ApplyQuickOutfitMenuOrder(
+        List<(int index, string name, string path, List<AnimationClip> clips)> outfits)
+    {
+        quickOutfitMenuOrder.RemoveAll(path => !outfits.Any(outfit => outfit.path == path));
+        foreach (var outfit in outfits)
+        {
+            if (!quickOutfitMenuOrder.Contains(outfit.path))
+                quickOutfitMenuOrder.Add(outfit.path);
+        }
+
+        return quickOutfitMenuOrder
+            .Select(path => outfits.First(outfit => outfit.path == path))
+            .ToList();
+    }
+
+    private void MoveQuickOutfitMenuItem(int sourceIndex, int destinationIndex)
+    {
+        if (sourceIndex < 0 || sourceIndex >= quickOutfitMenuOrder.Count ||
+            destinationIndex < 0 || destinationIndex >= quickOutfitMenuOrder.Count)
+            return;
+
+        string path = quickOutfitMenuOrder[sourceIndex];
+        quickOutfitMenuOrder.RemoveAt(sourceIndex);
+        quickOutfitMenuOrder.Insert(destinationIndex, path);
     }
 
     private void PageMenuIfNeeded(VRCExpressionsMenu menu, string menuName, string parentPath)
