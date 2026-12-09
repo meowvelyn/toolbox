@@ -22,6 +22,15 @@ public class ParameterCondition
 
 public class AddBoolLayer : EditorWindow
 {
+    [Serializable]
+    private class QuickOutfitItemOrder
+    {
+        public string outfitPath;
+        public List<string> itemKeys = new List<string>();
+    }
+
+    private const string QuickOutfitEnableItemKey = "__ENABLE_TOGGLE__";
+
     // Avatar components
     private VRCAvatarDescriptor avatarDescriptor;
     private AnimatorController controller;
@@ -45,6 +54,10 @@ public class AddBoolLayer : EditorWindow
     private string selectedIntParameter;
     [SerializeField]
     private List<string> quickOutfitMenuOrder = new List<string>();
+    [SerializeField]
+    private List<QuickOutfitItemOrder> quickOutfitItemOrders = new List<QuickOutfitItemOrder>();
+    [SerializeField]
+    private List<string> expandedQuickOutfitMenus = new List<string>();
 
     private Vector2 scrollPosition;
     private Vector2 quickOutfitOrderScrollPosition;
@@ -161,12 +174,15 @@ public class AddBoolLayer : EditorWindow
             string directoryPath = animationsDirectory != null ? AssetDatabase.GetAssetPath(animationsDirectory) : null;
             if (!string.IsNullOrEmpty(directoryPath) && AssetDatabase.IsValidFolder(directoryPath))
             {
-                var outfitPreview = ApplyQuickOutfitMenuOrder(GetQuickOutfitDirectories(false, false));
+                if (expandedQuickOutfitMenus == null)
+                    expandedQuickOutfitMenus = new List<string>();
+
+                var outfitPreview = ApplyQuickOutfitMenuOrder(GetQuickOutfitDirectories(true, false));
                 EditorGUILayout.Space();
                 EditorGUILayout.LabelField("Menu Order Preview", EditorStyles.boldLabel);
-                EditorGUILayout.HelpBox("This is the order used in the generated outfits menu. Use Up and Down to change it; folder numbers still set the integer value.", MessageType.Info);
+                EditorGUILayout.HelpBox("Use Up and Down to order outfits and items inside them. Folder numbers still set the integer value.", MessageType.Info);
 
-                quickOutfitOrderScrollPosition = EditorGUILayout.BeginScrollView(quickOutfitOrderScrollPosition, GUILayout.MaxHeight(180));
+                quickOutfitOrderScrollPosition = EditorGUILayout.BeginScrollView(quickOutfitOrderScrollPosition, GUILayout.MaxHeight(300));
                 if (outfitPreview.Count == 0)
                 {
                     EditorGUILayout.HelpBox("No numbered outfit folders with .anim clips found. Name folders like '0. Outfit Name'.", MessageType.Info);
@@ -177,7 +193,16 @@ public class AddBoolLayer : EditorWindow
                     for (int i = 0; i < outfitPreview.Count; i++)
                     {
                         EditorGUILayout.BeginHorizontal("box");
-                        EditorGUILayout.LabelField($"{i + 1}. {outfitPreview[i].name} (int {outfitPreview[i].index})");
+                        bool wasExpanded = expandedQuickOutfitMenus.Contains(outfitPreview[i].path);
+                        bool isExpanded = EditorGUILayout.Foldout(wasExpanded,
+                            $"{i + 1}. {outfitPreview[i].name} (int {outfitPreview[i].index}, {outfitPreview[i].clips.Count + 1} items)", true);
+                        if (isExpanded != wasExpanded)
+                        {
+                            if (isExpanded)
+                                expandedQuickOutfitMenus.Add(outfitPreview[i].path);
+                            else
+                                expandedQuickOutfitMenus.Remove(outfitPreview[i].path);
+                        }
                         using (new EditorGUI.DisabledScope(i == 0))
                         {
                             if (GUILayout.Button("Up", GUILayout.Width(44)))
@@ -197,6 +222,46 @@ public class AddBoolLayer : EditorWindow
                         EditorGUILayout.EndHorizontal();
                         if (orderChanged)
                             break;
+
+                        if (isExpanded)
+                        {
+                            bool itemOrderChanged = false;
+                            var submenuItemOrder = GetQuickOutfitMenuItemOrder(outfitPreview[i].path, outfitPreview[i].clips);
+                            for (int itemIndex = 0; itemIndex < submenuItemOrder.Count; itemIndex++)
+                            {
+                                string itemKey = submenuItemOrder[itemIndex];
+                                string itemName = itemKey == QuickOutfitEnableItemKey
+                                    ? "Enable"
+                                    : outfitPreview[i].clips.First(clip => NormalizeQuickOutfitAssetPath(AssetDatabase.GetAssetPath(clip)) == itemKey).name;
+                                EditorGUILayout.BeginHorizontal();
+                                GUILayout.Space(18);
+                                EditorGUILayout.LabelField($"{itemIndex + 1}. {itemName}");
+                                using (new EditorGUI.DisabledScope(itemIndex == 0))
+                                {
+                                    if (GUILayout.Button("Up", GUILayout.Width(44)))
+                                    {
+                                        MoveQuickOutfitSubmenuItem(submenuItemOrder, itemIndex, itemIndex - 1);
+                                        itemOrderChanged = true;
+                                    }
+                                }
+                                using (new EditorGUI.DisabledScope(itemIndex == submenuItemOrder.Count - 1))
+                                {
+                                    if (GUILayout.Button("Down", GUILayout.Width(54)))
+                                    {
+                                        MoveQuickOutfitSubmenuItem(submenuItemOrder, itemIndex, itemIndex + 1);
+                                        itemOrderChanged = true;
+                                    }
+                                }
+                                EditorGUILayout.EndHorizontal();
+                                if (itemOrderChanged)
+                                    break;
+                            }
+                            if (itemOrderChanged)
+                            {
+                                orderChanged = true;
+                                break;
+                            }
+                        }
                     }
                     if (orderChanged)
                         Repaint();
@@ -328,27 +393,33 @@ public class AddBoolLayer : EditorWindow
                     VRCExpressionsMenu outfitMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
                     outfitMenu.name = name;
 
-                    // Add "Enable" toggle for every outfit index, including zero.
-                    outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
+                    // Add menu controls in the user-selected submenu order.
+                    foreach (string itemKey in GetQuickOutfitMenuItemOrder(path, clips))
                     {
-                        name = "Enable",
-                        type = VRCExpressionsMenu.Control.ControlType.Toggle,
-                        parameter = new VRCExpressionsMenu.Control.Parameter() { name = selectedIntParameter },
-                        value = index
-                    });
-
-                    // Add toggles for each animation clip
-                    foreach (var clip in clips)
-                    {
-                        string layerName = $"{name}/{clip.name}";
-                        AddExpressionParameter(vrcParameters, layerName, "bool");
-                        outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
+                        if (itemKey == QuickOutfitEnableItemKey)
                         {
-                            name = clip.name,
-                            type = VRCExpressionsMenu.Control.ControlType.Toggle,
-                            parameter = new VRCExpressionsMenu.Control.Parameter() { name = layerName },
-                            value = 1.0F
-                        });
+                            // Keep the Enable toggle available for every outfit index, including zero.
+                            outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
+                            {
+                                name = "Enable",
+                                type = VRCExpressionsMenu.Control.ControlType.Toggle,
+                                parameter = new VRCExpressionsMenu.Control.Parameter() { name = selectedIntParameter },
+                                value = index
+                            });
+                        }
+                        else
+                        {
+                            var clip = clips.First(animationClip => NormalizeQuickOutfitAssetPath(AssetDatabase.GetAssetPath(animationClip)) == itemKey);
+                            string layerName = $"{name}/{clip.name}";
+                            AddExpressionParameter(vrcParameters, layerName, "bool");
+                            outfitMenu.controls.Add(new VRCExpressionsMenu.Control()
+                            {
+                                name = clip.name,
+                                type = VRCExpressionsMenu.Control.ControlType.Toggle,
+                                parameter = new VRCExpressionsMenu.Control.Parameter() { name = layerName },
+                                value = 1.0F
+                            });
+                        }
                     }
                     Debug.Log($"Outfit menu for '{name}' has {outfitMenu.controls.Count} controls before paging");
 
@@ -477,7 +548,9 @@ public class AddBoolLayer : EditorWindow
             }
 
             string name = match.Groups[2].Value;
-            string[] animationFiles = Directory.GetFiles(directory, "*.anim", SearchOption.TopDirectoryOnly);
+            string[] animationFiles = Directory.GetFiles(directory, "*.anim", SearchOption.TopDirectoryOnly)
+                .OrderBy(file => Path.GetFileName(file), StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             var clips = new List<AnimationClip>();
             if (loadClips)
             {
@@ -513,6 +586,9 @@ public class AddBoolLayer : EditorWindow
     private List<(int index, string name, string path, List<AnimationClip> clips)> ApplyQuickOutfitMenuOrder(
         List<(int index, string name, string path, List<AnimationClip> clips)> outfits)
     {
+        if (quickOutfitMenuOrder == null)
+            quickOutfitMenuOrder = new List<string>();
+
         quickOutfitMenuOrder.RemoveAll(path => !outfits.Any(outfit => outfit.path == path));
         foreach (var outfit in outfits)
         {
@@ -520,9 +596,59 @@ public class AddBoolLayer : EditorWindow
                 quickOutfitMenuOrder.Add(outfit.path);
         }
 
-        return quickOutfitMenuOrder
+        var orderedOutfits = quickOutfitMenuOrder
             .Select(path => outfits.First(outfit => outfit.path == path))
             .ToList();
+
+        return orderedOutfits
+            .Select(outfit => (
+                index: outfit.index,
+                name: outfit.name,
+                path: outfit.path,
+                clips: ApplyQuickOutfitItemOrder(outfit.path, outfit.clips)))
+            .ToList();
+    }
+
+    private List<string> GetQuickOutfitMenuItemOrder(string outfitPath, List<AnimationClip> clips)
+    {
+        if (quickOutfitItemOrders == null)
+            quickOutfitItemOrders = new List<QuickOutfitItemOrder>();
+
+        var itemOrder = quickOutfitItemOrders.FirstOrDefault(order => order != null && order.outfitPath == outfitPath);
+        if (itemOrder == null)
+        {
+            itemOrder = new QuickOutfitItemOrder { outfitPath = outfitPath };
+            quickOutfitItemOrders.Add(itemOrder);
+        }
+        if (itemOrder.itemKeys == null)
+            itemOrder.itemKeys = new List<string>();
+
+        var currentKeys = new List<string> { QuickOutfitEnableItemKey };
+        currentKeys.AddRange(clips.Select(clip => NormalizeQuickOutfitAssetPath(AssetDatabase.GetAssetPath(clip))));
+        itemOrder.itemKeys.RemoveAll(key => !currentKeys.Contains(key));
+        foreach (string key in currentKeys)
+        {
+            if (!itemOrder.itemKeys.Contains(key))
+                itemOrder.itemKeys.Add(key);
+        }
+
+        return itemOrder.itemKeys;
+    }
+
+    private List<AnimationClip> ApplyQuickOutfitItemOrder(string outfitPath, List<AnimationClip> clips)
+    {
+        var clipByPath = clips.ToDictionary(
+            clip => NormalizeQuickOutfitAssetPath(AssetDatabase.GetAssetPath(clip)),
+            clip => clip);
+        return GetQuickOutfitMenuItemOrder(outfitPath, clips)
+            .Where(key => key != QuickOutfitEnableItemKey)
+            .Select(key => clipByPath[key])
+            .ToList();
+    }
+
+    private static string NormalizeQuickOutfitAssetPath(string path)
+    {
+        return string.IsNullOrEmpty(path) ? path : path.Replace('\\', '/');
     }
 
     private void MoveQuickOutfitMenuItem(int sourceIndex, int destinationIndex)
@@ -534,6 +660,17 @@ public class AddBoolLayer : EditorWindow
         string path = quickOutfitMenuOrder[sourceIndex];
         quickOutfitMenuOrder.RemoveAt(sourceIndex);
         quickOutfitMenuOrder.Insert(destinationIndex, path);
+    }
+
+    private static void MoveQuickOutfitSubmenuItem(List<string> itemOrder, int sourceIndex, int destinationIndex)
+    {
+        if (sourceIndex < 0 || sourceIndex >= itemOrder.Count ||
+            destinationIndex < 0 || destinationIndex >= itemOrder.Count)
+            return;
+
+        string itemKey = itemOrder[sourceIndex];
+        itemOrder.RemoveAt(sourceIndex);
+        itemOrder.Insert(destinationIndex, itemKey);
     }
 
     private void PageMenuIfNeeded(VRCExpressionsMenu menu, string menuName, string parentPath)
