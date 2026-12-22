@@ -29,8 +29,7 @@ using UnityEditor.SceneManagement;
 /// Targets Unity 2021.3+ API. Does NOT modify original assets.
 ///
 /// Capture Modes:
-/// - Both: All MeshRenderers and SkinnedMeshRenderers at paths referenced in the clip
-///   that have any animated property curve.
+/// - Both: Mesh renderers at referenced paths, shown in their final clip visibility state.
 /// - OnlyOn: Only mesh renderers under paths that end ENABLED in the animation
 ///   (have an m_IsActive/m_Enabled curve ending ON).
 /// - OnlyOff: Only mesh renderers under paths that end DISABLED in the animation
@@ -45,13 +44,14 @@ public class ModelScreenshotter : EditorWindow
     private InputType inputType = InputType.AnimationClip;
     private AnimationClip selectedClip;
     private GameObject rootObject;
-    private string inputFolderPath = "";
-    private string outputFolderPath = "";
+    private DefaultAsset inputFolder;
+    private DefaultAsset outputFolder;
     private MeshCaptureMode captureMode = MeshCaptureMode.Both;
     private Camera selectedCamera;
     private int resolutionWidth = 1024;
     private int resolutionHeight = 1024;
     private bool applyMaPostProcessing = true;
+    private bool preserveAaoRendererPaths = true;
 
     // True once NDMF generated temporary assets for the batch's processed source
     // hierarchy, so they can be cleaned up after the batch is done.
@@ -109,42 +109,10 @@ public class ModelScreenshotter : EditorWindow
         }
         else if (inputType == InputType.Folder)
         {
-            EditorGUILayout.BeginHorizontal();
-
-            inputFolderPath = FolderField(
-                "Input Folder",
-                inputFolderPath
-            );
-
-            if (GUILayout.Button("Browse", GUILayout.Width(60)))
-            {
-                inputFolderPath = EditorUtility.OpenFolderPanel(
-                    "Select Input Folder",
-                    inputFolderPath,
-                    ""
-                );
-            }
-
-            EditorGUILayout.EndHorizontal();
+            inputFolder = FolderField("Input Folder", inputFolder);
         }
 
-        EditorGUILayout.BeginHorizontal();
-
-        outputFolderPath = FolderField(
-            "Output Folder",
-            outputFolderPath
-        );
-
-        if (GUILayout.Button("Browse", GUILayout.Width(60)))
-        {
-            outputFolderPath = EditorUtility.OpenFolderPanel(
-                "Select Output Folder",
-                outputFolderPath,
-                ""
-            );
-        }
-
-        EditorGUILayout.EndHorizontal();
+        outputFolder = FolderField("Output Folder", outputFolder);
 
         if (inputType != InputType.GameObject)
         {
@@ -204,6 +172,14 @@ public class ModelScreenshotter : EditorWindow
         }
         if (NdmfProcessorType == null)
             EditorGUILayout.HelpBox("Install NDMF to enable avatar post-processing.", MessageType.Info);
+        using (new EditorGUI.DisabledGroupScope(!applyMaPostProcessing || NdmfProcessorType == null))
+        {
+            preserveAaoRendererPaths = EditorGUILayout.Toggle(
+                new GUIContent("Preserve AAO renderer paths",
+                    "Removes Trace And Optimize and Merge Skinned Mesh from the temporary clone before the NDMF build. " +
+                    "Other AAO operations, including polygon removal, remain enabled."),
+                preserveAaoRendererPaths);
+        }
 
         EditorGUILayout.Space();
 
@@ -219,149 +195,56 @@ public class ModelScreenshotter : EditorWindow
     }
 
     /// <summary>
-    /// Draws a labeled folder path field that also accepts drag-and-dropped folders
-    /// (or files, using their parent folder) from the Project window.
+    /// Draws a project folder picker and rejects non-folder assets.
     /// </summary>
-    private string FolderField(
-        string label,
-        string value
-    )
+    private DefaultAsset FolderField(string label, DefaultAsset folder)
     {
-        Rect fieldRect =
-            EditorGUILayout.GetControlRect();
+        EditorGUI.BeginChangeCheck();
+        var selected = (DefaultAsset)EditorGUILayout.ObjectField(
+            label, folder, typeof(DefaultAsset), false);
+        if (!EditorGUI.EndChangeCheck())
+            return folder;
 
-        Rect labelRect =
-            new Rect(
-                fieldRect.x,
-                fieldRect.y,
-                EditorGUIUtility.labelWidth,
-                fieldRect.height
-            );
+        if (selected == null || !string.IsNullOrEmpty(GetFolderAssetPath(selected)))
+            return selected;
 
-        Rect textRect =
-            new Rect(
-                fieldRect.x + EditorGUIUtility.labelWidth,
-                fieldRect.y,
-                fieldRect.width - EditorGUIUtility.labelWidth,
-                fieldRect.height
-            );
-
-        GUI.Label(
-            labelRect,
-            label
-        );
-
-        string newValue =
-            EditorGUI.TextField(
-                textRect,
-                value
-            );
-
-        return HandleFolderDragDrop(
-            textRect,
-            newValue
-        );
+        ShowNotification(new GUIContent("Select a project folder."));
+        return folder;
     }
 
-    /// <summary>
-    /// Handles DragUpdated / DragPerform events over a folder field's rect.
-    /// </summary>
-    private string HandleFolderDragDrop(
-        Rect dropRect,
-        string currentValue
-    )
+    private static string GetFolderAssetPath(DefaultAsset folder)
     {
-        Event evt =
-            Event.current;
+        if (folder == null)
+            return "";
 
-        if (
-            evt.type != EventType.DragUpdated &&
-            evt.type != EventType.DragPerform
-        )
-        {
-            return currentValue;
-        }
-
-        if (!dropRect.Contains(evt.mousePosition))
-            return currentValue;
-
-        bool hasValidPath =
-            DragAndDrop.paths != null &&
-            DragAndDrop.paths.Length > 0 &&
-            (
-                Directory.Exists(DragAndDrop.paths[0]) ||
-                File.Exists(DragAndDrop.paths[0])
-            );
-
-        if (evt.type == EventType.DragUpdated)
-        {
-            DragAndDrop.visualMode =
-                hasValidPath
-                    ? DragAndDropVisualMode.Copy
-                    : DragAndDropVisualMode.Rejected;
-
-            evt.Use();
-
-            return currentValue;
-        }
-
-        // EventType.DragPerform
-        if (hasValidPath)
-        {
-            DragAndDrop.AcceptDrag();
-
-            string resolved =
-                ResolveFolderPath(
-                    DragAndDrop.paths[0]
-                );
-
-            evt.Use();
-
-            return resolved;
-        }
-
-        return currentValue;
+        string path = AssetDatabase.GetAssetPath(folder);
+        return AssetDatabase.IsValidFolder(path) ? path : "";
     }
 
-    /// <summary>
-    /// Converts a dragged asset path into an absolute OS folder path, matching the
-    /// paths returned by OpenFolderPanel. Project-relative paths (e.g. Assets/Foo)
-    /// are expanded relative to the project root; files resolve to their parent
-    /// folder.
-    /// </summary>
-    private string ResolveFolderPath(
-        string path
-    )
+    private string outputFolderPath
     {
-        string directory =
-            Directory.Exists(path)
-                ? path
-                : Path.GetDirectoryName(path);
-
-        if (string.IsNullOrEmpty(directory))
-            directory = path;
-
-        if (
-            !Path.IsPathRooted(directory) &&
-            (
-                directory.StartsWith("Assets") ||
-                directory.StartsWith("Packages")
-            )
-        )
+        get
         {
-            string projectRoot =
-                Directory.GetParent(
-                    Application.dataPath
-                ).FullName;
+            string path = GetFolderAssetPath(outputFolder);
+            return string.IsNullOrEmpty(path)
+                ? ""
+                : GetPhysicalFolderPath(path);
+        }
+    }
 
-            directory =
-                Path.Combine(
-                    projectRoot,
-                    directory
-                );
+    private static string GetPhysicalFolderPath(string path)
+    {
+        if (path.StartsWith("Packages/", StringComparison.Ordinal))
+        {
+            var package = UnityEditor.PackageManager.PackageInfo.FindForAssetPath(path);
+            if (package == null)
+                return "";
+
+            string relativePath = path.Substring(package.assetPath.Length).TrimStart('/');
+            return Path.GetFullPath(Path.Combine(package.resolvedPath, relativePath));
         }
 
-        return directory;
+        return Path.GetFullPath(Path.Combine(Directory.GetParent(Application.dataPath).FullName, path));
     }
 
     private bool ValidateInputs()
@@ -401,7 +284,7 @@ public class ModelScreenshotter : EditorWindow
 
         if (
             inputType == InputType.Folder &&
-            string.IsNullOrEmpty(inputFolderPath)
+            string.IsNullOrEmpty(GetFolderAssetPath(inputFolder))
         )
         {
             EditorUtility.DisplayDialog(
@@ -496,23 +379,43 @@ public class ModelScreenshotter : EditorWindow
     /// once. Every screenshot is captured from an Instantiate() of this hierarchy, so
     /// the MA / NDMF build only runs a single time instead of once per animation.
     /// </summary>
-    private GameObject BuildProcessedSource()
+    private GameObject BuildProcessedSource(GameObject sourceObject = null)
     {
+        sourceObject = sourceObject != null ? sourceObject : rootObject;
         GameObject source =
             GameObject.Instantiate(
-                rootObject,
+                sourceObject,
                 Vector3.zero,
                 Quaternion.identity
             );
 
         source.name =
-            rootObject.name;
+            sourceObject.name;
+
+        if (applyMaPostProcessing && preserveAaoRendererPaths && NdmfProcessorType != null)
+            RemoveAaoPathChangingComponents(source);
 
         ApplyMaPostProcessing(
             source
         );
 
         return source;
+    }
+
+    private static void RemoveAaoPathChangingComponents(GameObject root)
+    {
+        // AAO is optional. Match only these components so mesh edits such as
+        // RemoveZeroSizedPolygon and RemoveMeshByMask still run on the clone.
+        foreach (var component in root.GetComponentsInChildren<MonoBehaviour>(true))
+        {
+            if (component == null)
+                continue;
+
+            string typeName = component.GetType().FullName;
+            if (typeName == "Anatawa12.AvatarOptimizer.TraceAndOptimize" ||
+                typeName == "Anatawa12.AvatarOptimizer.MergeSkinnedMesh")
+                DestroyImmediate(component);
+        }
     }
 
     /// <summary>
@@ -636,16 +539,7 @@ public class ModelScreenshotter : EditorWindow
         }
         else if (inputType == InputType.Folder)
         {
-            string relativeInputPath =
-                inputFolderPath
-                    .Replace(Application.dataPath, "")
-                    .TrimStart('/', '\\');
-
-            if (!relativeInputPath.StartsWith("Assets/"))
-            {
-                relativeInputPath =
-                    "Assets/" + relativeInputPath;
-            }
+            string relativeInputPath = GetFolderAssetPath(inputFolder);
 
             if (!AssetDatabase.IsValidFolder(relativeInputPath))
             {
@@ -823,68 +717,49 @@ public class ModelScreenshotter : EditorWindow
     /// Analyzes an AnimationClip for paths with active/enabled curves,
     /// determining their end state at clip.length.
     /// </summary>
+    private static bool IsActiveBinding(EditorCurveBinding binding)
+    {
+        return binding.type == typeof(GameObject) && binding.propertyName == "m_IsActive";
+    }
+
+    private static bool IsRendererEnabledBinding(EditorCurveBinding binding)
+    {
+        return binding.type != null && typeof(Renderer).IsAssignableFrom(binding.type) &&
+            binding.propertyName == "m_Enabled";
+    }
+
     private (
         Dictionary<string, bool> endStates,
         Dictionary<string, bool> toggles
     ) AnalyzeAnimationClip(AnimationClip clip)
     {
-        Dictionary<string, bool> endStates =
-            new Dictionary<string, bool>();
+        var endStates = new Dictionary<string, bool>();
+        var toggles = new Dictionary<string, bool>();
 
-        Dictionary<string, bool> toggles =
-            new Dictionary<string, bool>();
-
-        var bindings =
-            AnimationUtility.GetCurveBindings(clip);
-
-        var groupedBindings =
-            bindings.GroupBy(b => b.path);
-
-        foreach (var group in groupedBindings)
+        foreach (var group in AnimationUtility.GetCurveBindings(clip)
+                     .Where(b => IsActiveBinding(b) || IsRendererEnabledBinding(b))
+                     .GroupBy(b => b.path))
         {
-            string path = group.Key;
-
-            var activeBinding =
-                group.FirstOrDefault(
-                    b =>
-                        b.propertyName.Contains("m_IsActive") ||
-                        b.propertyName.Contains("m_Enabled")
-                );
-
-            if (activeBinding.propertyName != null)
+            bool startOn = true;
+            bool endOn = true;
+            bool found = false;
+            foreach (var binding in group)
             {
-                AnimationCurve curve =
-                    AnimationUtility.GetEditorCurve(
-                        clip,
-                        activeBinding
-                    );
+                var curve = AnimationUtility.GetEditorCurve(clip, binding);
+                if (curve == null || curve.length == 0)
+                    continue;
 
-                if (curve.keys.Length > 0)
-                {
-                    float startTime =
-                        curve.keys.First().time;
-
-                    bool startState =
-                        curve.Evaluate(startTime) > 0.5f;
-
-                    bool endState =
-                        curve.Evaluate(clip.length) > 0.5f;
-
-                    endStates[path] = endState;
-
-                    bool isTurnedOn =
-                        !startState && endState;
-
-                    bool isTurnedOff =
-                        startState && !endState;
-
-                    if (isTurnedOn)
-                        toggles[path] = true;
-
-                    if (isTurnedOff)
-                        toggles[path] = false;
-                }
+                found = true;
+                startOn &= curve.Evaluate(0f) > 0.5f;
+                endOn &= curve.Evaluate(clip.length) > 0.5f;
             }
+
+            if (!found)
+                continue;
+
+            endStates[group.Key] = endOn;
+            if (startOn != endOn)
+                toggles[group.Key] = endOn;
         }
 
         return (endStates, toggles);
@@ -998,33 +873,18 @@ public class ModelScreenshotter : EditorWindow
 
         try
         {
-            EnableGameObjectsRecursively(
-                tempRoot
-            );
-
             SetLayerRecursively(
                 tempRoot,
                 TempLayer
             );
 
-            // Disable every renderer first.
-            var allRenderers =
-                tempRoot
-                    .GetComponentsInChildren<Renderer>(true);
+            // Apply the clip's visibility, then reveal the selected hierarchy.
+            ApplyClipVisibility(tempRoot, target.clip);
+            var renderHierarchy = ActivateRenderHierarchy(tempRoot.transform, target.rendererPaths);
 
+            var allRenderers = tempRoot.GetComponentsInChildren<Renderer>(true);
             foreach (var renderer in allRenderers)
-            {
                 renderer.enabled = false;
-            }
-
-            // Reset Animator to its default values.
-            Animator animator =
-                tempRoot.GetComponentInChildren<Animator>(true);
-
-            if (animator)
-            {
-                animator.WriteDefaultValues();
-            }
 
             // Enable only the selected mesh renderers.
             var supportedRenderers =
@@ -1042,14 +902,7 @@ public class ModelScreenshotter : EditorWindow
                     smr.updateWhenOffscreen = true;
                 }
 
-                string path =
-                    GetGameObjectPathRelative(
-                        renderer.transform,
-                        tempRoot.transform
-                    );
-
-                bool shouldEnable =
-                    target.rendererPaths.Contains(path);
+                bool shouldEnable = renderHierarchy.Contains(renderer.transform);
 
                 renderer.enabled =
                     shouldEnable;
@@ -1059,7 +912,10 @@ public class ModelScreenshotter : EditorWindow
             }
 
             if (enabledCount == 0)
+            {
+                Debug.LogWarning("ModelScreenshotter: no selected meshes found for " + target.name + ".");
                 return;
+            }
 
             Bounds meshBounds =
                 CalculateWorldBounds(
@@ -1129,7 +985,7 @@ public class ModelScreenshotter : EditorWindow
                 string baseName =
                     target.clip != null
                         ? target.clip.name
-                        : rootObject.name;
+                        : target.name;
 
                 var invalidFileNameChars = Path.GetInvalidFileNameChars();
                 string safeName = new string(baseName.Select(character =>
@@ -1176,16 +1032,61 @@ public class ModelScreenshotter : EditorWindow
         }
     }
 
-    private void EnableGameObjectsRecursively(GameObject go)
+    private void ApplyClipVisibility(GameObject root, AnimationClip clip)
     {
-        go.SetActive(true);
+        if (clip == null)
+            return;
 
-        foreach (Transform child in go.transform)
+        foreach (var binding in AnimationUtility.GetCurveBindings(clip))
         {
-            EnableGameObjectsRecursively(
-                child.gameObject
-            );
+            bool isActive = IsActiveBinding(binding);
+            bool isRendererEnabled = IsRendererEnabledBinding(binding);
+            if (!isActive && !isRendererEnabled)
+                continue;
+
+            var curve = AnimationUtility.GetEditorCurve(clip, binding);
+            if (curve == null || curve.length == 0)
+                continue;
+
+            bool enabled = curve.Evaluate(clip.length) > 0.5f;
+            if (isActive)
+            {
+                var target = TraverseToPath(root.transform, binding.path);
+                if (target != null)
+                    target.gameObject.SetActive(enabled);
+            }
+            else if (AnimationUtility.GetAnimatedObject(root, binding) is Renderer renderer)
+            {
+                renderer.enabled = enabled;
+            }
         }
+    }
+
+    private HashSet<Transform> ActivateRenderHierarchy(Transform root, IEnumerable<string> paths)
+    {
+        var renderHierarchy = new HashSet<Transform>();
+        foreach (string path in paths)
+        {
+            Transform selected = TraverseToPath(root, path);
+            if (selected == null)
+                continue;
+
+            // A selected object includes every descendant, even inactive ones.
+            foreach (Transform child in selected.GetComponentsInChildren<Transform>(true))
+            {
+                renderHierarchy.Add(child);
+                if (!child.gameObject.activeSelf)
+                    child.gameObject.SetActive(true);
+            }
+
+            // An inactive ancestor would still hide the selected object.
+            for (Transform parent = selected.parent; parent != null; parent = parent.parent)
+            {
+                if (!parent.gameObject.activeSelf)
+                    parent.gameObject.SetActive(true);
+            }
+        }
+        return renderHierarchy;
     }
 
     private void SetLayerRecursively(
@@ -1506,7 +1407,7 @@ public class ModelScreenshotter : EditorWindow
 
         // Apply MA post-processing once (reusing the normal source flow) and capture.
         GameObject sourceRoot =
-            BuildProcessedSource();
+            BuildProcessedSource(selected);
 
         try
         {
