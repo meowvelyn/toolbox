@@ -28,7 +28,7 @@ package manifest.
 To verify the current package locally:
 
 ```powershell
-python scripts/package.py --tag v0.5.0
+python scripts/package.py --tag v0.8.0
 ```
 
 The builder includes every file in the package directory and writes the ZIP to

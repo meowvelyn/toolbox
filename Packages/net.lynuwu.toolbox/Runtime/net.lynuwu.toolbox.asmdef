@@ -1,0 +1,4 @@
+{
+    "name": "net.lynuwu.toolbox",
+    "references": ["VRC.SDK3A", "VRC.SDKBase"]
+}

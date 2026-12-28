@@ -32,6 +32,22 @@ The example controller is completely assembled with the provided tools.
 
 **Note:** Ensure that "Write defaults" are enabled; otherwise, the tools will not work.
 
+## AutoFaceCenter
+
+Add **Auto Face Center** to a Camera in Edit Mode. It frames the first active
+VRChat avatar in that scene when added. Click **Center Face** after changing
+the pose, outfit or camera angle. Undo restores the previous camera settings.
+
+The component uses the eye midpoint when available. It looks for face tracking
+meshes, the lip sync mesh, then a skinned mesh named `Body`. Without a mesh
+it uses the center of the available humanoid head and eye bones.
+It keeps at least one metre of distance and fits the highest active mesh
+bound under the avatar to 95% of the frame height. This includes accessories.
+The component runs only in Edit Mode and is excluded from player builds.
+
+If upgrading from a standalone copy, remove `Assets/AutoFaceCenter.cs` and
+its `.meta` before installing the package. The package preserves its script GUID.
+
 ## Create Int Layer
 
 Animations added in the Create Int Layer are arranged in order. 
