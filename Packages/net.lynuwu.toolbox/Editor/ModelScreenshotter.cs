@@ -349,12 +349,10 @@ public class ModelScreenshotter : EditorWindow
 
             try
             {
-                foreach (var target in targets)
+                using (var batch = new CaptureBatch())
                 {
-                    CaptureClipScreenshot(
-                        target,
-                        sourceRoot
-                    );
+                    foreach (var target in targets)
+                        CaptureClipScreenshot(target, sourceRoot, batch);
                 }
 
                 AssetDatabase.Refresh();
@@ -858,7 +856,8 @@ public class ModelScreenshotter : EditorWindow
     /// </summary>
     private void CaptureClipScreenshot(
         ClipTarget target,
-        GameObject baseRoot
+        GameObject baseRoot,
+        CaptureBatch batch
     )
     {
         GameObject tempRoot =
@@ -882,148 +881,44 @@ public class ModelScreenshotter : EditorWindow
             ApplyClipVisibility(tempRoot, target.clip);
             var renderHierarchy = ActivateRenderHierarchy(tempRoot.transform, target.rendererPaths);
 
-            var allRenderers = tempRoot.GetComponentsInChildren<Renderer>(true);
-            foreach (var renderer in allRenderers)
-                renderer.enabled = false;
-
-            // Enable only the selected mesh renderers.
-            var supportedRenderers =
-                tempRoot
-                    .GetComponentsInChildren<Renderer>(true)
-                    .Where(IsSupportedMeshRenderer)
-                    .ToArray();
-
-            int enabledCount = 0;
-
-            foreach (var renderer in supportedRenderers)
-            {
-                if (renderer is SkinnedMeshRenderer smr)
-                {
-                    smr.updateWhenOffscreen = true;
-                }
-
-                bool shouldEnable = renderHierarchy.Contains(renderer.transform);
-
-                renderer.enabled =
-                    shouldEnable;
-
-                if (shouldEnable)
-                    enabledCount++;
-            }
-
-            if (enabledCount == 0)
+            if (!batch.SelectAndMeasure(tempRoot, renderHierarchy, out var meshBounds))
             {
                 Debug.LogWarning("ModelScreenshotter: no selected meshes found for " + target.name + ".");
                 return;
             }
 
-            Bounds meshBounds =
-                CalculateWorldBounds(
-                    tempRoot
-                );
-
-            Camera tempCam =
-                CreateTemporaryCamera(
-                    selectedCamera,
-                    meshBounds,
-                    resolutionWidth,
-                    resolutionHeight
-                );
-
-            RenderTexture rt =
-                new RenderTexture(
-                    resolutionWidth,
-                    resolutionHeight,
-                    24,
-                    RenderTextureFormat.ARGB32
-                );
-
-            tempCam.targetTexture =
-                rt;
-
-            var previousRenderTexture = RenderTexture.active;
-            Texture2D tex = null;
-            try
-            {
-                RenderTexture.active = rt;
-
-                tempCam.Render();
-
-                tex =
-                    new Texture2D(
-                        rt.width,
-                        rt.height,
-                        TextureFormat.ARGB32,
-                        false
+            string outputDir =
+                string.IsNullOrEmpty(target.subDir)
+                    ? outputFolderPath
+                    : Path.Combine(
+                        outputFolderPath,
+                        target.subDir
                     );
 
-                tex.ReadPixels(
-                    new Rect(
-                        0,
-                        0,
-                        rt.width,
-                        rt.height
-                    ),
-                    0,
-                    0
+            Directory.CreateDirectory(
+                outputDir
+            );
+
+            string baseName =
+                target.clip != null
+                    ? target.clip.name
+                    : target.name;
+
+            var invalidFileNameChars = Path.GetInvalidFileNameChars();
+            string safeName = new string(baseName.Select(character =>
+                invalidFileNameChars.Contains(character) ? '_' : character).ToArray()).Trim().Trim('.');
+            string fileName = (string.IsNullOrEmpty(safeName) ? "Screenshot" : safeName) + ".png";
+
+            string fullPath =
+                Path.Combine(
+                    outputDir,
+                    fileName
                 );
 
-                tex.Apply();
-
-                string outputDir =
-                    string.IsNullOrEmpty(target.subDir)
-                        ? outputFolderPath
-                        : Path.Combine(
-                            outputFolderPath,
-                            target.subDir
-                        );
-
-                Directory.CreateDirectory(
-                    outputDir
-                );
-
-                string baseName =
-                    target.clip != null
-                        ? target.clip.name
-                        : target.name;
-
-                var invalidFileNameChars = Path.GetInvalidFileNameChars();
-                string safeName = new string(baseName.Select(character =>
-                    invalidFileNameChars.Contains(character) ? '_' : character).ToArray()).Trim().Trim('.');
-                string fileName = (string.IsNullOrEmpty(safeName) ? "Screenshot" : safeName) + ".png";
-
-                string fullPath =
-                    Path.Combine(
-                        outputDir,
-                        fileName
-                    );
-
-                File.WriteAllBytes(
-                    fullPath,
-                    tex.EncodeToPNG()
-                );
-
-            }
-            finally
-            {
-                RenderTexture.active = previousRenderTexture;
-                if (tex != null)
-                    DestroyImmediate(tex);
-
-                if (rt != null)
-                {
-                    if (tempCam != null)
-                        tempCam.targetTexture = null;
-
-                    rt.Release();
-                    DestroyImmediate(rt);
-                }
-
-                if (tempCam != null)
-                    DestroyImmediate(
-                        tempCam.gameObject
-                    );
-            }
+            File.WriteAllBytes(
+                fullPath,
+                batch.RenderPng(selectedCamera, meshBounds, resolutionWidth, resolutionHeight)
+            );
         }
         finally
         {
@@ -1175,110 +1070,93 @@ public class ModelScreenshotter : EditorWindow
         }
     }
 
-    /// <summary>
-    /// Calculates combined world bounds of all enabled supported mesh renderers.
-    /// </summary>
-    private Bounds CalculateWorldBounds(
-        GameObject obj
-    )
+    // Each clip gets an independent clone. Only capture resources survive
+    // between clips, never renderer bounds or visibility from a previous pose.
+    private sealed class CaptureBatch : IDisposable
     {
-        Renderer[] renderers =
-            obj
-                .GetComponentsInChildren<Renderer>(true)
-                .Where(r =>
-                    r.enabled &&
-                    IsSupportedMeshRenderer(r)
-                )
-                .ToArray();
+        private readonly List<Renderer> renderers = new List<Renderer>();
+        private GameObject cameraObject;
+        private Camera camera;
+        private RenderTexture target;
+        private Texture2D pixels;
 
-        if (renderers.Length == 0)
+        public bool SelectAndMeasure(GameObject root, HashSet<Transform> selected, out Bounds bounds)
         {
-            return new Bounds(
-                Vector3.zero,
-                Vector3.one
-            );
+            root.GetComponentsInChildren(true, renderers);
+            int count = 0;
+            for (int i = 0; i < renderers.Count; i++)
+            {
+                var renderer = renderers[i];
+                bool show = IsSupportedMeshRenderer(renderer) && selected.Contains(renderer.transform);
+                if (renderer.enabled != show)
+                    renderer.enabled = show;
+                if (!show) continue;
+
+                if (renderer is SkinnedMeshRenderer skin && !skin.updateWhenOffscreen)
+                    skin.updateWhenOffscreen = true;
+                renderers[count++] = renderer;
+            }
+
+            // Read only the selected bounds after all visibility changes have settled.
+            bounds = count == 0 ? default : renderers[0].bounds;
+            for (int i = 1; i < count; i++)
+                bounds.Encapsulate(renderers[i].bounds);
+            renderers.Clear();
+            return count != 0;
         }
 
-        Bounds combinedBounds =
-            renderers[0].bounds;
-
-        for (int i = 1; i < renderers.Length; i++)
+        public byte[] RenderPng(Camera source, Bounds bounds, int width, int height)
         {
-            combinedBounds.Encapsulate(
-                renderers[i].bounds
-            );
+            // Camera settings and output dimensions are fixed for the entire batch.
+            if (!camera)
+            {
+                cameraObject = new GameObject("TempCam") { hideFlags = HideFlags.HideAndDontSave };
+                camera = cameraObject.AddComponent<Camera>();
+                camera.CopyFrom(source);
+                camera.enabled = false;
+                camera.orthographic = true;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Color.clear;
+                camera.nearClipPlane = -1000f;
+                camera.farClipPlane = 1000f;
+                camera.cullingMask = 1 << TempLayer;
+                camera.transform.rotation = Quaternion.LookRotation(source.transform.forward, source.transform.up);
+
+                target = new RenderTexture(width, height, 24, RenderTextureFormat.ARGB32);
+                camera.targetTexture = target;
+                pixels = new Texture2D(width, height, TextureFormat.ARGB32, false);
+            }
+
+            var extents = bounds.extents * 1.1f;
+            camera.orthographicSize = Mathf.Max(extents.y, extents.x / ((float)width / height));
+            camera.transform.position = bounds.center - camera.transform.forward * (extents.magnitude * 2f);
+
+            var previous = RenderTexture.active;
+            try
+            {
+                RenderTexture.active = target;
+                camera.Render();
+                // EncodeToPNG reads CPU pixels directly. No GPU upload or mipmaps are needed.
+                pixels.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+            }
+            return pixels.EncodeToPNG();
         }
 
-        return combinedBounds;
-    }
-
-    /// <summary>
-    /// Creates a temporary orthographic camera fitted to the mesh bounds.
-    /// </summary>
-    private Camera CreateTemporaryCamera(
-        Camera source,
-        Bounds meshBounds,
-        int width,
-        int height
-    )
-    {
-        GameObject camObj =
-            new GameObject("TempCam");
-
-        Camera tempCam =
-            camObj.AddComponent<Camera>();
-
-        tempCam.CopyFrom(source);
-
-        tempCam.orthographic = true;
-        tempCam.clearFlags =
-            CameraClearFlags.SolidColor;
-
-        tempCam.backgroundColor =
-            new Color(0, 0, 0, 0);
-
-        tempCam.nearClipPlane =
-            -1000f;
-
-        tempCam.farClipPlane =
-            1000f;
-
-        tempCam.cullingMask =
-            1 << TempLayer;
-
-        tempCam.transform.rotation =
-            Quaternion.LookRotation(
-                source.transform.forward,
-                source.transform.up
-            );
-
-        Vector3 expandedExtents =
-            meshBounds.extents * 1.1f;
-
-        Vector3 center =
-            meshBounds.center;
-
-        float aspectRatio =
-            (float)width / height;
-
-        float orthoHeight =
-            Mathf.Max(
-                expandedExtents.y,
-                expandedExtents.x / aspectRatio
-            );
-
-        tempCam.orthographicSize =
-            orthoHeight;
-
-        float backDistance =
-            expandedExtents.magnitude * 2f;
-
-        tempCam.transform.position =
-            center -
-            tempCam.transform.forward *
-            backDistance;
-
-        return tempCam;
+        public void Dispose()
+        {
+            if (camera) camera.targetTexture = null;
+            if (pixels) DestroyImmediate(pixels);
+            if (target)
+            {
+                target.Release();
+                DestroyImmediate(target);
+            }
+            if (cameraObject) DestroyImmediate(cameraObject);
+        }
     }
 
     /// <summary>
@@ -1411,10 +1289,8 @@ public class ModelScreenshotter : EditorWindow
 
         try
         {
-            CaptureClipScreenshot(
-                target,
-                sourceRoot
-            );
+            using (var batch = new CaptureBatch())
+                CaptureClipScreenshot(target, sourceRoot, batch);
         }
         finally
         {

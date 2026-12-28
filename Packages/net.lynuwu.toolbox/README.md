@@ -36,13 +36,42 @@ The example controller is completely assembled with the provided tools.
 
 Add **Auto Face Center** to a Camera in Edit Mode. It frames the first active
 VRChat avatar in that scene when added. Click **Center Face** after changing
-the pose, outfit or camera angle. Undo restores the previous camera settings.
+the pose, outfit or camera angle. Undo restores a manual framing change.
+
+Enable **Live Update** to follow pose, outfit and target changes in either
+mode in Edit Mode. It defaults to off. **Refresh Rate** targets 10 Hz
+(default), 24 Hz, 30 Hz or 60 Hz. Actual cadence depends on editor load. When
+the camera, target and pose stay still, it skips reframing. Camera and
+target movement in world space can reuse the previous mesh measurements.
+Click **Center Face** to force a fresh measurement. Automatic
+changes do not create individual Undo entries. Turn it off to keep the last
+framing and adjust the camera manually.
+
+Live Update reuses bounds for unchanged meshes. On readable skinned meshes
+it tracks bones with nonzero vertex weights. When weights are unavailable
+it checks all assigned bones. Moving, rotating or scaling the avatar root
+triggers a full measurement.
+
+Toggle **Lock Size** to keep aiming while you edit the Camera's Orthographic
+Size. This applies to manual and live framing. Unlock to resume automatic
+fitting on the next live refresh or click **Center Face**. With size locked,
+an explicit target or a valid face mesh and eye pair allow the camera to
+aim without baking meshes.
+
+**Center** aligns the camera with the target on world X and Y, sets world rotation
+to (0, 180, 0), and keeps at least one metre of distance on positive Z.
+**Look At** rotates the camera in place, even when closer than one metre.
+**Avatar Override** selects the descriptor for automatic targeting and mesh bounds.
+It defaults to the first active avatar in the scene. **Target Override** supplies
+an explicit aim point in either mode. Without an avatar, an explicit target
+still works and the camera keeps its current orthographic size.
 
 The component uses the eye midpoint when available. It looks for face tracking
 meshes, the lip sync mesh, then a skinned mesh named `Body`. Without a mesh
 it uses the center of the available humanoid head and eye bones.
-It keeps at least one metre of distance and fits the highest active mesh
-bound under the avatar to 95% of the frame height. This includes accessories.
+It fits the highest active mesh bound among the descriptor's descendants to
+95% of the frame height. This includes accessories and excludes renderers
+on the descriptor itself or elsewhere in the scene.
 The component runs only in Edit Mode and is excluded from player builds.
 
 If upgrading from a standalone copy, remove `Assets/AutoFaceCenter.cs` and
